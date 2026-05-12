@@ -1,0 +1,68 @@
+# Reddit Health Dashboard Configuration
+
+reddit:
+  client_id: "YOUR_CLIENT_ID"
+  client_secret: "YOUR_CLIENT_SECRET"
+  user_agent: "HealthDashboard/1.0 by YourUsername"
+  # Optional: for authenticated requests (higher rate limits)
+  username: ""
+  password: ""
+
+# Subreddits to monitor
+subreddits:
+  - "YourSubreddit"
+  - "AnotherSubreddit"
+
+# Feature keywords to track (case-insensitive)
+features:
+  - name: "Feature A"
+    keywords: ["feature a", "featurea"]
+  - name: "Feature B"
+    keywords: ["feature b", "dark mode"]
+  - name: "Feature C"
+    keywords: ["feature c", "search"]
+
+# Scraping schedule
+schedule:
+  # How often to run in minutes (Reddit allows ~1000 requests/10 min for OAuth)
+  interval_minutes: 60
+  # Max posts to fetch per subreddit per run
+  posts_per_subreddit: 100
+  # How far back to look (in days) on first run
+  initial_lookback_days: 7
+
+# Notification settings
+notifications:
+  # Console always prints; set others as needed
+  console: true
+
+  # Slack/Discord webhook
+  webhook:
+    enabled: false
+    url: "https://hooks.slack.com/services/YOUR/WEBHOOK/URL"
+
+  # Email via SMTP
+  email:
+    enabled: false
+    smtp_host: "smtp.gmail.com"
+    smtp_port: 587
+    username: "you@example.com"
+    password: "YOUR_APP_PASSWORD"
+    from_addr: "you@example.com"
+    to_addrs:
+      - "recipient@example.com"
+
+  # Minimum sentiment score change to trigger a notification (0-100)
+  alert_threshold: 10
+  # Notify when a feature is mentioned N or more times in a single run
+  mention_alert_count: 5
+
+# Dashboard server
+dashboard:
+  host: "0.0.0.0"
+  port: 5000
+  debug: false
+
+# Storage
+storage:
+  db_path: "data/dashboard.db"

@@ -1,0 +1,200 @@
+{% extends "base.html" %}
+{% block title %}Overview — Feature Health Dashboard{% endblock %}
+
+{% block content %}
+<!-- Day filter -->
+<div class="day-filter">
+  {% for d in [7, 14, 30, 90] %}
+  <a href="?days={{ d }}" class="{% if days == d %}active{% endif %}">{{ d }}d</a>
+  {% endfor %}
+</div>
+
+<!-- Overall NPS-like score -->
+<section>
+  <p class="section-title">Overall Health Score</p>
+  <div class="card" style="display:flex; align-items:center; gap:40px; flex-wrap:wrap;">
+    <div class="stat-tile">
+      {% if overall_nps.score is not none %}
+        {% if overall_nps.score >= 30 %}
+          <div class="nps-score good">{{ overall_nps.score }}</div>
+        {% elif overall_nps.score >= 0 %}
+          <div class="nps-score ok">{{ overall_nps.score }}</div>
+        {% else %}
+          <div class="nps-score bad">{{ overall_nps.score }}</div>
+        {% endif %}
+      {% else %}
+        <div class="nps-score neutral">—</div>
+      {% endif %}
+      <div class="label">NPS-like Score (−100 → +100)</div>
+    </div>
+    <div style="flex:1; min-width:200px;">
+      <div class="bar-wrap" style="margin-bottom:8px;">
+        <span style="width:80px; color:var(--green); font-size:12px;">Positive {{ overall_nps.positive_pct }}%</span>
+        <div class="bar-track"><div class="bar-fill pos" style="width:{{ overall_nps.positive_pct }}%"></div></div>
+      </div>
+      <div class="bar-wrap" style="margin-bottom:8px;">
+        <span style="width:80px; color:var(--muted); font-size:12px;">Neutral {{ overall_nps.neutral_pct }}%</span>
+        <div class="bar-track"><div class="bar-fill" style="width:{{ overall_nps.neutral_pct }}%; background:var(--muted);"></div></div>
+      </div>
+      <div class="bar-wrap">
+        <span style="width:80px; color:var(--red); font-size:12px;">Negative {{ overall_nps.negative_pct }}%</span>
+        <div class="bar-track"><div class="bar-fill neg" style="width:{{ overall_nps.negative_pct }}%"></div></div>
+      </div>
+    </div>
+    <div class="stat-tile">
+      <div class="value">{{ overall_nps.total }}</div>
+      <div class="label">Total mentions</div>
+    </div>
+  </div>
+</section>
+
+<!-- Sentiment trend chart (all features) -->
+<section>
+  <p class="section-title">Sentiment Trend — All Features</p>
+  <div class="card">
+    <div class="canvas-wrap">
+      <canvas id="trendChart"></canvas>
+    </div>
+  </div>
+</section>
+
+<!-- Per-feature table -->
+<section>
+  <p class="section-title">Feature Breakdown</p>
+  <div class="card" style="padding:0; overflow:hidden;">
+    <table>
+      <thead>
+        <tr>
+          <th>Feature</th>
+          <th>Mentions</th>
+          <th>Posts</th>
+          <th>Comments</th>
+          <th>Upvotes</th>
+          <th>Positive / Negative</th>
+          <th>NPS-like</th>
+          <th>Questions</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for s in summaries %}
+        <tr>
+          <td><a href="/feature/{{ s.feature | urlencode }}?days={{ days }}">{{ s.feature }}</a></td>
+          <td><strong>{{ s.mention_count }}</strong></td>
+          <td>{{ s.post_count }}</td>
+          <td>{{ s.comment_count }}</td>
+          <td>{{ s.total_upvotes }}</td>
+          <td>
+            <div class="bar-wrap">
+              <span class="positive" style="font-size:11px; width:32px;">{{ s.positive_pct }}%</span>
+              <div class="bar-track" style="min-width:60px;">
+                <div class="bar-fill pos" style="width:{{ s.positive_pct }}%"></div>
+              </div>
+              <span class="negative" style="font-size:11px; width:32px;">{{ s.negative_pct }}%</span>
+            </div>
+          </td>
+          <td>
+            {% if s.nps_like_score >= 30 %}
+              <span class="positive"><strong>{{ s.nps_like_score }}</strong></span>
+            {% elif s.nps_like_score >= 0 %}
+              <span class="amber"><strong>{{ s.nps_like_score }}</strong></span>
+            {% else %}
+              <span class="negative"><strong>{{ s.nps_like_score }}</strong></span>
+            {% endif %}
+          </td>
+          <td>{{ s.question_count }}</td>
+        </tr>
+        {% else %}
+        <tr><td colspan="8" style="color:var(--muted); text-align:center; padding:24px;">No data yet — run the scraper to populate.</td></tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+</section>
+
+<!-- Recent runs -->
+<section>
+  <p class="section-title">Recent Scrape Runs</p>
+  <div class="card" style="padding:0; overflow:hidden;">
+    <table>
+      <thead>
+        <tr><th>Started</th><th>Finished</th><th>Items Found</th><th>Status</th></tr>
+      </thead>
+      <tbody>
+        {% for r in runs %}
+        <tr>
+          <td>{{ r.started_at | int | timestamp_fmt }}</td>
+          <td>{{ r.finished_at | int | timestamp_fmt if r.finished_at else '—' }}</td>
+          <td>{{ r.items_found if r.items_found is not none else '—' }}</td>
+          <td>
+            {% if r.error %}<span class="pill negative">Error</span>
+            {% elif r.finished_at %}<span class="pill positive">OK</span>
+            {% else %}<span class="pill neutral">Running</span>{% endif %}
+          </td>
+        </tr>
+        {% else %}
+        <tr><td colspan="4" style="color:var(--muted); text-align:center; padding:16px;">No runs recorded yet.</td></tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+</section>
+
+<script>
+(async () => {
+  const days = {{ days }};
+  const res = await fetch(`/api/trend?days=${days}`);
+  const data = await res.json();
+
+  new Chart(document.getElementById('trendChart'), {
+    type: 'line',
+    data: {
+      labels: data.map(d => d.day),
+      datasets: [
+        {
+          label: 'Avg Sentiment',
+          data: data.map(d => d.avg_sentiment),
+          borderColor: '#3b82f6',
+          backgroundColor: 'rgba(59,130,246,0.1)',
+          fill: true,
+          tension: 0.3,
+          pointRadius: 3,
+          yAxisID: 'y',
+        },
+        {
+          label: 'Mentions',
+          data: data.map(d => d.mentions),
+          borderColor: '#a855f7',
+          backgroundColor: 'rgba(168,85,247,0.1)',
+          fill: false,
+          tension: 0.3,
+          pointRadius: 3,
+          yAxisID: 'y2',
+          borderDash: [4, 2],
+        },
+      ],
+    },
+    options: {
+      responsive: true,
+      maintainAspectRatio: false,
+      interaction: { mode: 'index', intersect: false },
+      plugins: { legend: { labels: { color: '#8892a4', font: { size: 12 } } } },
+      scales: {
+        x:  { ticks: { color: '#8892a4' }, grid: { color: '#2d3147' } },
+        y:  {
+          ticks: { color: '#8892a4' },
+          grid: { color: '#2d3147' },
+          min: -1, max: 1,
+          title: { display: true, text: 'Sentiment', color: '#8892a4' },
+        },
+        y2: {
+          position: 'right',
+          ticks: { color: '#8892a4' },
+          grid: { drawOnChartArea: false },
+          title: { display: true, text: 'Mentions', color: '#8892a4' },
+        },
+      },
+    },
+  });
+})();
+</script>
+{% endblock %}

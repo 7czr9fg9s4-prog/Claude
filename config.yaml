@@ -1,12 +1,5 @@
 # Reddit Health Dashboard Configuration
-
-reddit:
-  client_id: "YOUR_CLIENT_ID"
-  client_secret: "YOUR_CLIENT_SECRET"
-  user_agent: "HealthDashboard/1.0 by YourUsername"
-  # Optional: for authenticated requests (higher rate limits)
-  username: ""
-  password: ""
+# No Reddit account or API credentials needed — uses the public JSON API
 
 # Subreddits to monitor
 subreddits:

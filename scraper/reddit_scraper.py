@@ -1,46 +1,34 @@
 import logging
 import time
-from datetime import datetime, timezone
 from typing import Generator
 
-import praw
-from praw.models import Comment, Submission
+import requests
 
 logger = logging.getLogger(__name__)
 
+# Reddit requires a descriptive User-Agent or it will rate-limit aggressively
+_USER_AGENT = "HealthDashboard/1.0 (no-auth JSON scraper)"
+_BASE = "https://www.reddit.com"
+# Respect Reddit's crawl-delay: 1 request/2 seconds for unauthenticated clients
+_REQUEST_DELAY = 2  # seconds between requests
+_INTER_SUBREDDIT_SLEEP = 3  # seconds between subreddits
+
 
 class RedditScraper:
-    """Scrapes Reddit posts and comments, respecting API rate limits."""
-
-    # PRAW enforces 60 req/min for OAuth, 30 req/min for read-only.
-    # We add a small sleep between subreddit fetches to stay safe.
-    INTER_SUBREDDIT_SLEEP = 2  # seconds
+    """Scrapes Reddit posts and comments using the public JSON API (no credentials needed)."""
 
     def __init__(self, config: dict):
-        reddit_cfg = config["reddit"]
-        kwargs = {
-            "client_id": reddit_cfg["client_id"],
-            "client_secret": reddit_cfg["client_secret"],
-            "user_agent": reddit_cfg["user_agent"],
-        }
-        if reddit_cfg.get("username") and reddit_cfg.get("password"):
-            kwargs["username"] = reddit_cfg["username"]
-            kwargs["password"] = reddit_cfg["password"]
-
-        self.reddit = praw.Reddit(**kwargs)
-        self.reddit.read_only = not (reddit_cfg.get("username") and reddit_cfg.get("password"))
         self.features = config["features"]
         self.posts_per_subreddit = config["schedule"]["posts_per_subreddit"]
+        self.session = requests.Session()
+        self.session.headers.update({"User-Agent": _USER_AGENT})
 
     # ------------------------------------------------------------------
     # Public API
     # ------------------------------------------------------------------
 
     def scrape(self, subreddits: list[str], since_utc: float | None = None) -> list[dict]:
-        """Fetch posts (and their top-level comments) newer than *since_utc*.
-
-        Returns a flat list of mention dicts ready for the analysis layer.
-        """
+        """Fetch posts and comments newer than *since_utc* across all subreddits."""
         results = []
         for sub_name in subreddits:
             logger.info("Scraping r/%s", sub_name)
@@ -50,7 +38,7 @@ class RedditScraper:
                 logger.info("  → %d matching items from r/%s", len(mentions), sub_name)
             except Exception as exc:
                 logger.error("Failed to scrape r/%s: %s", sub_name, exc)
-            time.sleep(self.INTER_SUBREDDIT_SLEEP)
+            time.sleep(_INTER_SUBREDDIT_SLEEP)
         return results
 
     # ------------------------------------------------------------------
@@ -58,69 +46,127 @@ class RedditScraper:
     # ------------------------------------------------------------------
 
     def _scrape_subreddit(self, sub_name: str, since_utc: float | None) -> Generator[dict, None, None]:
-        subreddit = self.reddit.subreddit(sub_name)
-        posts_checked = 0
-
-        for submission in subreddit.new(limit=self.posts_per_subreddit):
-            if since_utc and submission.created_utc <= since_utc:
+        posts = self._fetch_posts(sub_name)
+        for post in posts:
+            if since_utc and post["created_utc"] <= since_utc:
                 continue
 
-            posts_checked += 1
-            matched_features = self._match_features(submission.title + " " + (submission.selftext or ""))
+            matched = self._match_features(post["title"] + " " + post["body"])
+            if matched:
+                yield {**post, "features": matched}
 
-            if matched_features:
-                yield self._submission_to_dict(submission, matched_features)
+            # Fetch comments for this post and check them too
+            try:
+                for comment in self._fetch_comments(sub_name, post["id"]):
+                    if since_utc and comment["created_utc"] <= since_utc:
+                        continue
+                    c_matched = self._match_features(comment["body"])
+                    if c_matched:
+                        yield {**comment, "title": post["title"], "features": c_matched}
+                time.sleep(_REQUEST_DELAY)
+            except Exception as exc:
+                logger.warning("Could not fetch comments for %s: %s", post["id"], exc)
 
-            # Check top-level comments for feature mentions too
-            submission.comments.replace_more(limit=0)
-            for comment in submission.comments.list():
-                if since_utc and comment.created_utc <= since_utc:
+    def _fetch_posts(self, sub_name: str) -> list[dict]:
+        """Fetch up to posts_per_subreddit posts from /r/<sub>/new.json."""
+        posts = []
+        after = None
+        limit = min(self.posts_per_subreddit, 100)  # Reddit max per page is 100
+
+        while len(posts) < self.posts_per_subreddit:
+            params = {"limit": limit, "raw_json": 1}
+            if after:
+                params["after"] = after
+
+            url = f"{_BASE}/r/{sub_name}/new.json"
+            resp = self._get(url, params=params)
+            if resp is None:
+                break
+
+            children = resp.get("data", {}).get("children", [])
+            if not children:
+                break
+
+            for child in children:
+                d = child.get("data", {})
+                posts.append(self._post_data(d))
+
+            after = resp.get("data", {}).get("after")
+            if not after or len(posts) >= self.posts_per_subreddit:
+                break
+
+            time.sleep(_REQUEST_DELAY)
+
+        return posts[:self.posts_per_subreddit]
+
+    def _fetch_comments(self, sub_name: str, post_id: str) -> list[dict]:
+        """Fetch top-level comments for a post."""
+        url = f"{_BASE}/r/{sub_name}/comments/{post_id}.json"
+        resp = self._get(url, params={"limit": 100, "depth": 1, "raw_json": 1})
+        if resp is None or not isinstance(resp, list) or len(resp) < 2:
+            return []
+
+        comments = []
+        for child in resp[1].get("data", {}).get("children", []):
+            d = child.get("data", {})
+            if child.get("kind") == "t1" and d.get("body") and d.get("body") != "[deleted]":
+                comments.append(self._comment_data(d, sub_name))
+        return comments
+
+    def _get(self, url: str, params: dict | None = None):
+        """GET with retry on rate-limit (429) and basic error handling."""
+        for attempt in range(3):
+            try:
+                resp = self.session.get(url, params=params, timeout=15)
+                if resp.status_code == 429:
+                    wait = int(resp.headers.get("Retry-After", 60))
+                    logger.warning("Rate limited — waiting %ds", wait)
+                    time.sleep(wait)
                     continue
-                c_features = self._match_features(comment.body)
-                if c_features:
-                    yield self._comment_to_dict(comment, submission, c_features)
-
-        logger.debug("  Checked %d posts in r/%s", posts_checked, sub_name)
+                resp.raise_for_status()
+                data = resp.json()
+                # Reddit sometimes wraps in a list (comments endpoint)
+                return data
+            except Exception as exc:
+                logger.error("Request failed (%s): %s", url, exc)
+                if attempt < 2:
+                    time.sleep(5)
+        return None
 
     def _match_features(self, text: str) -> list[str]:
-        """Return names of features mentioned in *text*."""
         text_lower = text.lower()
-        matched = []
-        for feature in self.features:
-            if any(kw.lower() in text_lower for kw in feature["keywords"]):
-                matched.append(feature["name"])
-        return matched
+        return [
+            f["name"] for f in self.features
+            if any(kw.lower() in text_lower for kw in f["keywords"])
+        ]
 
     @staticmethod
-    def _submission_to_dict(submission: Submission, features: list[str]) -> dict:
+    def _post_data(d: dict) -> dict:
         return {
-            "id": submission.id,
+            "id": d.get("id", ""),
             "type": "post",
-            "subreddit": submission.subreddit.display_name,
-            "author": str(submission.author) if submission.author else "[deleted]",
-            "title": submission.title,
-            "body": submission.selftext or "",
-            "url": f"https://reddit.com{submission.permalink}",
-            "score": submission.score,
-            "upvote_ratio": submission.upvote_ratio,
-            "num_comments": submission.num_comments,
-            "created_utc": submission.created_utc,
-            "features": features,
+            "subreddit": d.get("subreddit", ""),
+            "author": d.get("author", "[deleted]"),
+            "title": d.get("title", ""),
+            "body": d.get("selftext", ""),
+            "url": f"https://reddit.com{d.get('permalink', '')}",
+            "score": d.get("score", 0),
+            "upvote_ratio": d.get("upvote_ratio"),
+            "num_comments": d.get("num_comments", 0),
+            "created_utc": d.get("created_utc", 0),
         }
 
     @staticmethod
-    def _comment_to_dict(comment: Comment, submission: Submission, features: list[str]) -> dict:
+    def _comment_data(d: dict, subreddit: str) -> dict:
         return {
-            "id": comment.id,
+            "id": d.get("id", ""),
             "type": "comment",
-            "subreddit": submission.subreddit.display_name,
-            "author": str(comment.author) if comment.author else "[deleted]",
-            "title": submission.title,
-            "body": comment.body,
-            "url": f"https://reddit.com{comment.permalink}",
-            "score": comment.score,
+            "subreddit": subreddit,
+            "author": d.get("author", "[deleted]"),
+            "body": d.get("body", ""),
+            "url": f"https://reddit.com{d.get('permalink', '')}",
+            "score": d.get("score", 0),
             "upvote_ratio": None,
             "num_comments": None,
-            "created_utc": comment.created_utc,
-            "features": features,
+            "created_utc": d.get("created_utc", 0),
         }

@@ -1,0 +1,42 @@
+name: Job Search Agent
+
+on:
+  schedule:
+    - cron: "0 6,14,22 * * *"   # 06:00, 14:00, 22:00 UTC (≈ 08:00, 16:00, 00:00 Berlin)
+  workflow_dispatch:              # manual trigger for testing
+
+jobs:
+  search:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Restore job database
+        uses: actions/cache@v4
+        with:
+          path: data/jobs.db
+          key: jobs-db-${{ github.run_id }}
+          restore-keys: |
+            jobs-db-
+
+      - name: Run job search
+        env:
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+        run: python -m job_search.main
+
+      - name: Save job database
+        uses: actions/cache@v4
+        if: always()
+        with:
+          path: data/jobs.db
+          key: jobs-db-${{ github.run_id }}
